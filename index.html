@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8"/>
+<title>Revisão Colaborativa MMAT/CASP</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.19.3/xlsx.full.min.js"></script>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto;margin:0;background:#f5f7fa;color:#222}
+  header{background:#004c97;color:#fff;padding:.8rem 1rem;display:flex;align-items:center;justify-content:space-between}
+  h1{margin:0;font-size:1.3rem}
+  .btn{background:#004c97;color:#fff;border:0;padding:.5rem .9rem;border-radius:4px;cursor:pointer}
+  .btn:hover{filter:brightness(1.1)}
+  .danger{background:#c62828}
+  .container{max-width:1100px;margin:1rem auto;padding:0 1rem}
+  .box{background:#fff;border:1px solid #ddd;border-radius:6px;padding:1rem;margin-bottom:1rem}
+  table{width:100%;border-collapse:collapse;font-size:.9rem}
+  th,td{border:1px solid #bbb;padding:.4rem;text-align:center}
+  th{background:#eee}
+  .yes{background:#d4f8d4}
+  .no {background:#f8d4d4}
+  .na {background:#f0f0f0}
+  #dropZone{border:2px dashed #004c97;border-radius:6px;padding:2rem;text-align:center;color:#004c97;cursor:pointer}
+  #dropZone.dragover{background:#e3f2fd}
+  textarea{width:100%;resize:vertical}
+  .hide{display:none}
+</style>
+</head>
+<body>
+
+<header>
+  <div>Revisão Colaborativa MMAT/CASP</div>
+  <div>
+    <span id="userEmail"></span>
+    <button class="btn" onclick="logout()">Sair</button>
+  </div>
+</header>
+
+<div class="container">
+
+  <!-- LOGIN -->
+  <section id="loginSec" class="box">
+    <h2>Entrar</h2>
+    <input id="email" type="email" placeholder="E-mail"/>
+    <input id="pwd" type="password" placeholder="Senha (≥6 caracteres)"/>
+    <button class="btn" onclick="login()">Entrar / Criar conta</button>
+  </section>
+
+  <!-- DASHBOARD -->
+  <section id="dashSec" class="hide">
+    <button class="btn" onclick="newReview()">+ Nova revisão</button>
+    <h3>Minhas revisões</h3>
+    <ul id="reviewList"></ul>
+  </section>
+
+  <!-- REVIEW DETAIL -->
+  <section id="revSec" class="hide">
+    <h2 id="revTitle"></h2>
+    <div style="display:flex;gap:1rem">
+      <button class="btn" onclick="showImport()">Importar PDFs</button>
+      <button class="btn" onclick="showAssess()">Avaliar artigos</button>
+      <button class="btn" onclick="showConflicts()">Resolver conflitos</button>
+      <button class="btn" onclick="exportCSV()">CSV</button>
+      <button class="btn" onclick="exportXLSX()">Excel</button>
+    </div>
+    <div id="revBody"></div>
+  </section>
+
+  <!-- IMPORT PDFS -->
+  <div id="importBox" class="box hide">
+    <h3>Arraste & solte os PDFs aqui</h3>
+    <div id="dropZone">Ou clique para selecionar</div>
+    <input id="fileInput" type="file" multiple accept=".pdf" class="hide"/>
+    <ul id="pdfList"></ul>
+  </div>
+
+  <!-- ASSESS -->
+  <div id="assessBox" class="box hide">
+    <h3>Avaliar artigos (<span id="assessRemain"></span> restantes)</h3>
+    <select id="instrument" onchange="saveInst()">
+      <option value="mmat">MMAT 2018</option>
+      <option value="casp">CASP Qualitativo</option>
+    </select>
+    <div id="assessForm"></div>
+  </div>
+
+  <!-- CONFLICTS -->
+  <div id="conflictsBox" class="box hide">
+    <h3>Conflitos entre revisores</h3>
+    <div id="conflictsList"></div>
+  </div>
+
+</div>
+
+<script>
+/*********************************************************************/
+/* 0. UTILS & CONSTANTS                                              */
+/*********************************************************************/
+const DB_NAME = "RevDB";
+const DB_VERSION = 1;
+const STORE_USERS = "users";
+const STORE_REVIEWS = "reviews";
+const STORE_ARTICLES = "articles";
+const STORE_ASSESS = "assess";
+
+const CRIT = {
+  mmat: [
+    "1. Clara pergunta de pesquisa?",
+    "2. Dados qualitativos relevantes?",
+    "3. Dados quantitativos aleatórios?",
+    "4. Dados quantitativos não-aleatórios?",
+    "5. Métodos mistos apropriados?",
+    "6. Adequação da amostra quali?",
+    "7. Adequação da análise quanti?",
+    "8. Integração plausível?"
+  ],
+  casp: [
+    "1. Pergunta clara?",
+    "2. Abordagem quali apropriada?",
+    "3. Desenho apropriado?",
+    "4. Recrutamento apropriado?",
+    "5. Coleta de dados apropriada?",
+    "6. Relação pesquisador-participante?",
+    "7. Aspectos éticos?",
+    "8. Análise rigorosa?",
+    "9. Declaração clara dos achados?",
+    "10. Valor científico?"
+  ]
+};
+
+let db, currentUser, currentReview;
+
+/*********************************************************************/
+/* 1. INDEXEDDB BOOTSTRAP                                            */
+/*********************************************************************/
+async function openDB(){
+  return new Promise((res,rej)=>{
+    const req = indexedDB.open(DB_NAME,DB_VERSION);
+    req.onerror=()=>rej(req.error);
+    req.onsuccess=()=>{db=req.result; res();};
+    req.onupgradeneeded=()=>{
+      const d=req.result;
+      d.createObjectStore(STORE_USERS,{keyPath:"email"});
+      d.createObjectStore(STORE_REVIEWS,{keyPath:"id"});
+      d.createObjectStore(STORE_ARTICLES,{keyPath:"id"});
+      d.createObjectStore(STORE_ASSESS,{keyPath:"key"}); // key: reviewId+articleId+user
+    };
+  });
+}
+
+/*********************************************************************/
+/* 2. LOGIN / LOGOUT                                                 */
+/*********************************************************************/
+function login(){
+  const em = document.getElementById("email").value.trim();
+  const pw = document.getElementById("pwd").value;
+  if(!em||pw.length<6){alert("Preencha e-mail e senha (≥6)");return;}
+  const tx = db.transaction(STORE_USERS,"readwrite");
+  const st = tx.objectStore(STORE_USERS);
+  st.get(em).onsuccess=function(e){
+    let u = e.target.result;
+    if(!u){ u={email:em,password:pw}; st.add(u); }
+    else if(u.password!==pw){alert("Senha incorreta");return;}
+    currentUser=u;
+    localStorage.setItem("user",JSON.stringify(u));
+    showDash();
+  };
+}
+function logout(){
+  currentUser=null;
+  localStorage.removeItem("user");
+  ["loginSec","dashSec","revSec"].forEach(id=>document.getElementById(id).classList.add("hide"));
+  document.getElementById("loginSec").classList.remove("hide");
+}
+function autoLogin(){
+  const u = localStorage.getItem("user");
+  if(u){ currentUser=JSON.parse(u); showDash(); }
+}
+
+/*********************************************************************/
+/* 3. DASHBOARD                                                      */
+/*********************************************************************/
+function showDash(){
+  document.getElementById("loginSec").classList.add("hide");
+  document.getElementById("revSec").classList.add("hide");
+  document.getElementById("dashSec").classList.remove("hide");
+  document.getElementById("userEmail").textContent = currentUser.email;
+  listReviews();
+}
+function listReviews(){
+  const tx = db.transaction(STORE_REVIEWS,"readonly");
+  const st = tx.objectStore(STORE_REVIEWS);
+  const idx = st.index("byUser");
+  const req = idx.getAll(currentUser.email);
+  req.onsuccess=()=>{
+    const ul = document.getElementById("reviewList");
+    ul.innerHTML="";
+    req.result.forEach(r=>{
+      const li=document.createElement("li");
+      li.innerHTML=`${r.title} (${r.createdAt}) <button class="btn" onclick="openReview('${r.id}')">Abrir</button>`;
+      ul.appendChild(li);
+    });
+  };
+}
+function newReview(){
+  const title = prompt("Título da revisão:");
+  if(!title)return;
+  const id = crypto.randomUUID();
+  const rev = {id, title, user:currentUser.email, createdAt:new Date().toISOString().slice(0,10), instrument:"mmat"};
+  const tx = db.transaction(STORE_REVIEWS,"readwrite");
+  tx.objectStore(STORE_REVIEWS).put(rev).onsuccess=()=>openReview(id);
+}
+
+/*********************************************************************/
+/* 4. OPEN REVIEW                                                    */
+/*********************************************************************/
+function openReview(id){
+  currentReview=id;
+  const tx = db.transaction(STORE_REVIEWS,"readonly");
+  tx.objectStore(STORE_REVIEWS).get(id).onsuccess=e=>{
+    const r = e.target.result;
+    document.getElementById("revTitle").textContent = r.title;
+    document.getElementById("instrument").value = r.instrument;
+    document.getElementById("dashSec").classList.add("hide");
+    document.getElementById("revSec").classList.remove("hide");
+    document.getElementById("importBox").classList.add("hide");
+    document.getElementById("assessBox").classList.add("hide");
+    document.getElementById("conflictsBox").classList.add("hide");
+  };
+}
+function saveInst(){
+  const tx = db.transaction(STORE_REVIEWS,"readwrite");
+  tx.objectStore(STORE_REVIEWS).get(currentReview).onsuccess=e=>{
+    const r=e.target.result;
+    r.instrument=document.getElementById("instrument").value;
+    tx.objectStore(STORE_REVIEWS).put(r);
+  };
+}
+
+/*********************************************************************/
+/* 5. IMPORT PDFS                                                    */
+/*********************************************************************/
+function showImport(){
+  document.getElementById("importBox").classList.remove("hide");
+  document.getElementById("assessBox").classList.add("hide");
+  document.getElementById("conflictsBox").classList.add("hide");
+  listImported();
+}
+const drop = document.getElementById("dropZone");
+drop.onclick=()=>document.getElementById("fileInput").click();
+
+["dragenter","dragover","dragleave","drop"].forEach(evt=>{
+  drop.addEventListener(evt, e=>{e.preventDefault();e.stopPropagation();});
+});
+["dragenter","dragover"].forEach(evt=>{
+  drop.addEventListener(evt,()=>drop.classList.add("dragover"));
+});
+["dragleave","drop"].forEach(evt=>{
+  drop.addEventListener(evt,()=>drop.classList.remove("dragover"));
+});
+drop.addEventListener("drop",e=>{
+  handleFiles(e.dataTransfer.files);
+});
+document.getElementById("fileInput").onchange=e=>{
+  handleFiles(e.target.files);
+};
+
+function handleFiles(files){
+  [...files].forEach(f=>{
+    const reader = new FileReader();
+    reader.onload=async()=>{
+      const txt = await extractTextPDF(reader.result);
+      const art={
+        id:crypto.randomUUID(),
+        reviewId:currentReview,
+        fileName:f.name,
+        text:txt,
+        uploadedAt:new Date().toISOString()
+      };
+      db.transaction(STORE_ARTICLES,"readwrite").objectStore(STORE_ARTICLES).put(art);
+      listImported();
+    };
+    reader.readAsArrayBuffer(f);
+  });
+}
+async function extractTextPDF(ab){
+  const pdf=await pdfjsLib.getDocument({data:ab}).promise;
+  let full="";
+  for(let i=1;i<=pdf.numPages;i++){
+    const page=await pdf.getPage(i);
+    const txt=await page.getTextContent();
+    full+=txt.items.map(o=>o.str).join(" ")+"\n";
+  }
+  return full;
+}
+function listImported(){
+  const tx=db.transaction(STORE_ARTICLES,"readonly");
+  const idx=tx.objectStore(STORE_ARTICLES).index("byReview");
+  idx.getAll(currentReview).onsuccess=e=>{
+    const ul=document.getElementById("pdfList");
+    ul.innerHTML="";
+    e.target.result.forEach(a=>{
+      const li=document.createElement("li");
+      li.textContent=`${a.fileName} (${a.text.length} chars)`;
+      ul.appendChild(li);
+    });
+  };
+}
+
+/*********************************************************************/
+/* 6. ASSESS                                                         */
+/*********************************************************************/
+function showAssess(){
+  document.getElementById("assessBox").classList.remove("hide");
+  document.getElementById("importBox").classList.add("hide");
+  document.getElementById("conflictsBox").classList.add("hide");
+  loadAssessForm();
+}
+function loadAssessForm(){
+  const inst=document.getElementById("instrument").value;
+  const crit=CRIT[inst];
+  const tx=db.transaction(STORE_ARTICLES,"readonly");
+  tx.objectStore(STORE_ARTICLES).index("byReview").getAll(currentReview).onsuccess=async e=>{
+    const arts=e.target.result;
+    const form=document.getElementById("assessForm");
+    form.innerHTML="";
+    let remain=0;
+    for(const art of arts){
+      const key=`${currentReview}::${art.id}::${currentUser.email}`;
+      const ass=await dbGet(STORE_ASSESS,key);
+      const answered=ass && ass.answers && ass.answers.length===crit.length;
+      if(!answered) remain++;
+      const dv=document.createElement("div");
+      dv.className="box";
+      dv.innerHTML=`
+        <strong>${art.fileName}</strong>
+        <details>
+          <summary>Ver texto extraído</summary>
+          <textarea rows="4" readonly>${art.text}</textarea>
+        </details>
+        <table>
+          <thead><tr><th>Critério</th><th>Sim</th><th>Não</th><th>N/A</th></tr></thead>
+          <tbody>
+            ${crit.map((c,j)=>{
+              const val=answered? ass.answers[j] : "";
+              return`<tr>
+                <td style="text-align:left">${c}</td>
+                <td class="yes"><input type="radio" name="${key}_${j}" value="yes" ${val==="yes"?"checked":""}></td>
+                <td class="no"><input type="radio" name="${key}_${j}" value="no" ${val==="no"?"checked":""}></td>
+                <td class="na"><input type="radio" name="${key}_${j}" value="na" ${val==="na"?"checked":""}></td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+        <button class="btn" onclick="saveAssess('${key}')">Salvar avaliação</button>
+      `;
+      form.appendChild(dv);
+    }
+    document.getElementById("assessRemain").textContent=remain;
+  };
+}
+function saveAssess(key){
+  const inst=document.getElementById("instrument").value;
+  const crit=CRIT[inst];
+  const answers=[];
+  for(let j=0;j<crit.length;j++){
+    const sel=document.querySelector(`input[name="${key}_${j}"]:checked`);
+    answers.push(sel?sel.value:"");
+  }
+  const rec={key,reviewId:currentReview,answers,instrument:inst,user:currentUser.email,date:new Date().toISOString()};
+  db.transaction(STORE_ASSESS,"readwrite").objectStore(STORE_ASSESS).put(rec);
+  alert("Avaliação salva!");
+  loadAssessForm();
+}
+
+/*********************************************************************/
+/* 7. CONFLICTS                                                      */
+/*********************************************************************/
+async function showConflicts(){
+  document.getElementById("conflictsBox").classList.remove("hide");
+  document.getElementById("importBox").classList.add("hide");
+  document.getElementById("assessBox").classList.add("hide");
+  const arts=await dbGetAllIndex(STORE_ARTICLES,"byReview",currentReview);
+  const inst=document.getElementById("instrument").value;
+  const crit=CRIT[inst];
+  const div=document.getElementById("conflictsList");
+  div.innerHTML="";
+  for(const art of arts){
+    const asses=await dbGetAllIndex(STORE_ASSESS,"byArticle",`${currentReview}::${art.id}`);
+    if(asses.length<2) continue;
+    const rev1=asses[0]; const rev2=asses[1];
+    let diff="";
+    for(let i=0;i<crit.length;i++){
+      if(rev1.answers[i]!==rev2.answers[i]){
+        diff+=`<li>${crit[i]} → ${rev1.user}: ${rev1.answers[i]} | ${rev2.user}: ${rev2.answers[i]}</li>`;
+      }
+    }
+    if(diff){
+      div.innerHTML+=`<div class="box">
+        <strong>${art.fileName}</strong>
+        <ul>${diff}</ul>
+        <details>
+          <summary>Texto do artigo</summary>
+          <textarea readonly>${art.text}</textarea>
+        </details>
+      </div>`;
+    }
+  }
+  if(!div.innerHTML) div.innerHTML="<p>Nenhum conflito encontrado.</p>";
+}
+
+/*********************************************************************/
+/* 8. EXPORT                                                         */
+/*********************************************************************/
+async function exportCSV(){
+  const arts=await dbGetAllIndex(STORE_ARTICLES,"byReview",currentReview);
+  const inst=document.getElementById("instrument").value;
+  const crit=CRIT[inst];
+  const asses=await dbGetAllIndex(STORE_ASSESS,"byReview",currentReview);
+  let csv="Artigo;Revisor;"+crit.map((c,i)=>"Q"+(i+1)).join(";")+"\n";
+  for(const art of arts){
+    for(const ass of asses.filter(a=>a.articleId===art.id)){
+      csv+=(art.fileName||art.id)+";"+ass.user+";"+ass.answers.join(";")+"\n";
+    }
+  }
+  downloadBlob(csv,"avaliacao.csv","text/csv");
+}
+async function exportXLSX(){
+  const arts=await dbGetAllIndex(STORE_ARTICLES,"byReview",currentReview);
+  const inst=document.getElementById("instrument").value;
+  const crit=CRIT[inst];
+  const asses=await dbGetAllIndex(STORE_ASSESS,"byReview",currentReview);
+  const wsData=[["Artigo","Revisor",...crit]];
+  for(const art of arts){
+    for(const ass of asses.filter(a=>a.articleId===art.id)){
+      wsData.push([art.fileName||art.id,ass.user,...ass.answers]);
+    }
+  }
+  const wb=XLSX.utils.book_new();
+  const ws=XLSX.utils.aoa_to_sheet(wsData);
+  XLSX.utils.book_append_sheet(wb,ws,"Avaliacao");
+  XLSX.writeFile(wb,"avaliacao.xlsx");
+}
+
+/*********************************************************************/
+/* 9. DB HELPERS                                                     */
+/*********************************************************************/
+function dbGet(store,key){
+  return new Promise(res=>{
+    db.transaction(store).objectStore(store).get(key).onsuccess=e=>res(e.target.result);
+  });
+}
+function dbGetAllIndex(store,indexName,key){
+  return new Promise(res=>{
+    const req=db.transaction(store).objectStore(store).index(indexName).getAll(key);
+    req.onsuccess=()=>res(req.result);
+  });
+}
+function downloadBlob(data,filename,type){
+  const blob=new Blob([data],{type});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a");
+  a.href=url; a.download=filename; a.click();
+}
+
+/*********************************************************************/
+/* 10. INIT                                                          */
+/*********************************************************************/
+openDB().then(()=>{
+  autoLogin();
+  // cria índices compostos se ainda não existirem
+  try{db.transaction(STORE_ASSESS).objectStore(STORE_ASSESS).createIndex("byReview","reviewId");}catch{}
+  try{db.transaction(STORE_ASSESS).objectStore(STORE_ASSESS).createIndex("byArticle",["reviewId","articleId"]);}catch{}
+  try{db.transaction(STORE_ARTICLES).objectStore(STORE_ARTICLES).createIndex("byReview","reviewId");}catch{}
+});
+</script>
+</body>
+</html>
